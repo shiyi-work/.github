@@ -1,0 +1,74 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit
+          import re
+          import subprocess
+
+          root = Path.cwd()
+          files = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"]).decode().split("\0")
+          if "profile/README.md" not in files:
+              raise SystemExit("缺少项目说明")
+          for name in filter(None, files):
+              path = Path(name)
+              if path.is_symlink():
+                  raise SystemExit("文档不能是符号链接")
+              text = path.read_text(encoding="utf-8-sig")
+              if not text.strip() or "\0" in text:
+                  raise SystemExit("文档为空或含非法字符")
+              if name == "profile/README.md" and not re.search(r"^#\s+\S", text, re.M):
+                  raise SystemExit("README 缺少一级标题")
+              fence = None
+              for row in text.splitlines():
+                  if re.match(r"^(<<<<<<< |>>>>>>> )", row):
+                      raise SystemExit("文档有未解决的合并冲突")
+                  if fence:
+                      if re.fullmatch(r" {0,3}" + re.escape(fence) + fence[0] + r"*\s*", row):
+                          fence = None
+                      continue
+                  opened = re.match(r"^ {0,3}(`{3,}|~{3,})", row)
+                  if opened:
+                      fence = opened[1]
+                      continue
+                  for href in re.findall(r"\]\(([^\s)]+)\)", row):
+                      url = urlsplit(href)
+                      if url.scheme in ("https", "http") and not url.hostname:
+                          raise SystemExit("组织简介含无效的网址")
+                      if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+                          continue
+                      target = (path.parent / unquote(url.path)).resolve()
+                      if not target.is_relative_to(root) or not target.exists():
+                          raise SystemExit("文档本地链接失效或超出仓库")
+              if fence:
+                  raise SystemExit("文档存在未闭合的代码块")
+          print("Markdown 结构和本地链接检查通过")
+          PY
