@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pr-ci-${{ github.event.pull_request.number || github.ref }}
+  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -23,52 +23,229 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -I -B - <<'PY'
-          from pathlib import Path
-          from urllib.parse import unquote, urlsplit
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            test "$GITHUB_SHA" = "$QUEUE_SHA"
+          fi
+          # 只在临时环境安装指定版本和摘要的解析器，不从项目导入代码。
+          tools=$(mktemp -d)
+          python3 -I -m venv "$tools/venv"
+          cat > "$tools/requirements.txt" <<'REQ'
+          markdown-it-py==4.4.0 --hash=sha256:54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad
+          mdurl==0.1.2 --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+          REQ
+          if ! "$tools/venv/bin/python" -I -m pip --isolated --disable-pip-version-check install -q --no-cache-dir --only-binary=:all: --require-hashes -r "$tools/requirements.txt" >/dev/null 2>&1; then
+            echo "Markdown 检查依赖安装失败，请核对软件源、版本及摘要" >&2
+            exit 1
+          fi
+          "$tools/venv/bin/python" -I -B - <<'PY'
+          import os
           import re
           import subprocess
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from urllib.parse import unquote, urlsplit
 
-          root = Path.cwd()
-          files = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"]).decode().split("\0")
-          if "profile/README.md" not in files:
-              raise SystemExit("缺少项目说明")
-          for name in filter(None, files):
-              path = Path(name)
-              if path.is_symlink():
-                  raise SystemExit("文档不能是符号链接")
-              text = path.read_text(encoding="utf-8-sig")
+          from markdown_it import MarkdownIt
+
+          MAIN_DOCUMENT = "profile/README.md"
+
+
+          class Invalid(Exception):
+              """只使用固定诊断信息和位置，禁止在日志中输出链接和正文。"""
+
+
+          class Parser(MarkdownIt):
+              def normalizeLink(self, url):
+                  # 避免解析器提前把无效的 %ZZ 修复为 %25ZZ，仍由 CommonMark 解析括号及转义。
+                  return url
+
+
+          class Html(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.links = []
+
+              def handle_starttag(self, tag, attrs):
+                  values = dict(attrs)
+                  if value := values.get("id") or (tag == "a" and values.get("name")):
+                      self.ids.add(value)
+                  for key in ("href", "src"):
+                      if key in values:
+                          self.links.append(values[key] or "")
+
+
+          parser = Parser("commonmark")
+
+
+          def inspect(text, require_title):
               if not text.strip() or "\0" in text:
-                  raise SystemExit("文档为空或含非法字符")
-              if name == "profile/README.md" and not re.search(r"^#\s+\S", text, re.M):
-                  raise SystemExit("README 缺少一级标题")
-              fence = None
-              for row in text.splitlines():
-                  if re.match(r"^(<<<<<<< |>>>>>>> )", row):
-                      raise SystemExit("文档有未解决的合并冲突")
-                  if fence:
-                      if re.fullmatch(r" {0,3}" + re.escape(fence) + fence[0] + r"*\s*", row):
-                          fence = None
+                  raise Invalid("空文档或包含非法字符")
+              tokens = parser.parse(text)
+              html = Html()
+              title, code = False, set()
+              for i, token in enumerate(tokens):
+                  if token.type == "heading_open":
+                      parts = tokens[i + 1].children or []
+                      label = "".join(t.content for t in parts if t.type in ("text", "code_inline", "image"))
+                      title |= token.tag == "h1" and token.level == 0 and bool(label.strip())
+                      slug = re.sub(r"[^\w -]", "", label.lower()).replace(" ", "-")
+                      candidate, suffix = slug, 0
+                      while candidate in html.ids:
+                          suffix += 1
+                          candidate = f"{slug}-{suffix}"
+                      html.ids.add(candidate)
+                  if token.type in ("code_block", "fence"):
+                      start, end = token.map
+                      lines = token.content.count("\n") + int(bool(token.content) and not token.content.endswith("\n"))
+                      if token.type == "fence" and end - start != lines + 2:
+                          raise Invalid("代码围栏未闭合")
+                      code.update(range(start, end))
+                  if token.type == "html_block":
+                      html.feed(token.content)
+                  for child in token.children or []:
+                      if child.type == "html_inline":
+                          html.feed(child.content)
+                      elif child.type in ("link_open", "image"):
+                          html.links.append(child.attrs["href" if child.type == "link_open" else "src"])
+              html.close()
+              if require_title and not title:
+                  raise Invalid("缺少非空一级标题")
+              for number, line in enumerate(text.split("\n")):
+                  if number not in code and re.match(r"^(?:<{7}|>{7})(?:\s|$)", line):
+                      raise Invalid("正文中包含冲突标记")
+              return html
+
+
+          def check_link(root, source, href, targets, docs, readmes):
+              if re.search(r"%(?![0-9A-Fa-f]{2})", href):
+                  raise Invalid("百分号转义无效")
+              try:
+                  url = urlsplit(href)
+                  if url.scheme in ("http", "https") or url.netloc:
+                      if (not url.hostname or re.search(r"\s", url.hostname)
+                              or url.netloc.endswith(":") or url.port == 0):
+                          raise Invalid("主机或端口无效")
+                      return
+                  if url.scheme:
+                      return
+                  rel = unquote(url.path, errors="strict")
+                  fragment = unquote(url.fragment, errors="strict")
+              except ValueError:
+                  raise Invalid("网址、端口或编码无效") from None
+              base = root if rel.startswith("/") else source.parent
+              target = (base / rel.lstrip("/")).absolute() if rel else source
+              # 对照 Git 清单校验原始目标和实际路径，不允许用未跟踪的别名指向合法文件。
+              target = Path(os.path.normpath(target))
+              if target not in targets or not target.exists() or target.resolve() != target:
+                  raise Invalid("路径未跟踪、失效、包含符号链接或越界")
+              if rel.endswith("/") and not target.is_dir():
+                  raise Invalid("文件路径末尾有多余斜杠")
+              if fragment and target.is_dir():
+                  target = readmes.get(target)
+                  if target is None:
+                      raise Invalid("目录没有可核对的 README")
+              if fragment and target in docs and fragment not in docs[target].ids:
+                  raise Invalid("章节锚点不存在")
+
+
+          def location(root, path, index):
+              name = path.relative_to(root).as_posix()
+              if re.fullmatch(r"[\w./-]{1,120}", name):
+                  return name
+              return f"第 {index} 个 Git 文件"
+
+
+          def validate(root, tracked, entry="README.md"):
+              if root / entry not in tracked:
+                  raise Invalid("缺少项目说明")
+              targets = {p for path in tracked for p in (path, *path.parents) if p.is_relative_to(root)}
+              docs, readmes = {}, {}
+              for i, path in enumerate(sorted(tracked), 1):
+                  if path.suffix.lower() not in (".md", ".markdown"):
                       continue
-                  opened = re.match(r"^ {0,3}(`{3,}|~{3,})", row)
-                  if opened:
-                      fence = opened[1]
+                  try:
+                      if path.resolve() != path:
+                          raise Invalid("文档路径包含符号链接")
+                      docs[path] = inspect(path.read_text(encoding="utf-8-sig"), path == root / entry)
+                      if path.stem.casefold() == "readme":
+                          readmes[path.parent] = path
+                  except UnicodeDecodeError as error:
+                      raise Invalid(f"{location(root, path, i)} 不是 UTF-8，字节位置 {error.start}") from None
+                  except Invalid as error:
+                      raise Invalid(f"{location(root, path, i)}，{error}") from None
+              for i, path in enumerate(sorted(tracked), 1):
+                  if path in docs:
+                      for j, href in enumerate(docs[path].links, 1):
+                          try:
+                              check_link(root, path, href, targets, docs, readmes)
+                          except Invalid as error:
+                              raise Invalid(f"{location(root, path, i)} 的第 {j} 个链接，{error}") from None
+              return len(docs)
+
+
+          # 回归用例只使用临时样本，不能依赖仓库恰好不存在某个非法目标。
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp).resolve()
+              readme, page, index = root / "README.md", root / "docs/API(v2).md", root / "docs/README.md"
+              tracked = {readme, page, index, root / "%", root / "%ZZ"}
+              page.parent.mkdir()
+              for path in tracked:
+                  path.touch()
+              index.write_text("## Intro\n<a name='detail'></a>")
+              page.write_text("# Intro\n[根](/README.md#文档) [外部](//example.com/x)")
+              (root / ".git").mkdir()
+              (root / ".git/HEAD").touch()
+              (root / "local.txt").touch()
+              readme.write_text("# 文档\n[文件](docs/API(v2).md?raw=1#intro) [目录](docs/#intro)\n"
+                                r"[原样](docs/API(v2).md) [转义](docs/API\(v2\).md) [编码](docs/API%28v2%29.md)" "\n"
+                                "[百分号](%25) [字面量](%25ZZ) <a href='docs/#detail'>链接</a>\n\n"
+                                "<div><img src='/docs/API(v2).md'><a href='https://example.org:443/'>站点</a></div>\n\n"
+                                + chr(96) + "[示例](missing.md)" + chr(96) + "\n~~~\n<<<<<<< HEAD\n~~~~")
+              validate(root, tracked)
+              page.write_text("# Intro")
+              for case in ("~~~\n# 示例\n~~~", "#\n正文", "# 标题\n~~~", "# 标题\n<<<<<<< HEAD",
+                           "# 标题\n[说明](missing.md)", '# 标题\n[说明](missing.md "详情")',
+                           "# 标题\n[根](/missing.md)", "# 标题\n![图](/missing.png)", "# 标题\n[越界](../)",
+                           "# 标题\n[未跟踪](local.txt)", "# 标题\n[内部](.git/HEAD)",
+                           "# 标题\n[尾斜杠](docs/API(v2).md/)", "# 标题\n[参数](missing.md?raw=1)",
+                           "# 标题\n[章节](docs/API(v2).md#missing)", "# 标题\n[本页](#missing)",
+                           "# 标题\n[目录](docs/#missing)", "# 标题\n[错误](%)", "# 标题\n[错误](%ZZ)",
+                           "# 标题\n<a href='missing.md'>链接</a>", "# 标题\n\n<div><img src='missing.png'></div>",
+                           "# 标题\n[端口](https://example.org:abc/)", "# 标题\n[端口](https://example.org:65536/)"):
+                  readme.write_text(case)
+                  try:
+                      validate(root, tracked)
+                  except Invalid:
                       continue
-                  for href in re.findall(r"\]\(([^\s)]+)\)", row):
-                      url = urlsplit(href)
-                      if url.scheme in ("https", "http") and not url.hostname:
-                          raise SystemExit("组织简介含无效的网址")
-                      if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
-                          continue
-                      target = (path.parent / unquote(url.path)).resolve()
-                      if not target.is_relative_to(root) or not target.exists():
-                          raise SystemExit("文档本地链接失效或超出仓库")
-              if fence:
-                  raise SystemExit("文档存在未闭合的代码块")
-          print("Markdown 结构和本地链接检查通过")
+                  raise SystemExit("Markdown 反例未被拦截")
+
+          try:
+              raw = subprocess.check_output(["git", "ls-files", "-z"], stderr=subprocess.PIPE)
+          except subprocess.CalledProcessError as error:
+              raise SystemExit(f"读取 Git 清单失败，退出码 {error.returncode}") from None
+          except OSError as error:
+              raise SystemExit(f"无法启动 Git，系统错误码 {error.errno}") from None
+          try:
+              root = Path.cwd()
+              files = {root / name for name in raw.decode().split("\0") if name}
+              count = validate(root, files, MAIN_DOCUMENT)
+          except Invalid as error:
+              raise SystemExit(str(error)) from None
+          except UnicodeDecodeError:
+              raise SystemExit("Git 文件名不是有效的 UTF-8") from None
+          except OSError as error:
+              raise SystemExit(f"读取文档或路径失败，系统错误码 {error.errno}") from None
+          except Exception as error:
+              raise SystemExit(f"解析器内部异常 {type(error).__name__}") from None
+          print(f"Markdown 回归样例和 {count} 份文档校验通过")
           PY
